@@ -41,16 +41,23 @@
 
 ## 让 OC 像真人一样自由聊天（关键一步）
 
-规则模式只能回答设定内话题。要"今天吃了什么"这种自由闲聊，需要本地大模型：
+规则模式只能回答设定内话题。要"今天吃了什么"这种自由闲聊，需要本地大模型。项目支持两种后端，任选其一：
+
+### 方式一：llama.cpp（推荐，免安装、直接吃显卡）
+
+1. 下载 llama.cpp 的 Windows Vulkan 构建（`llama-*-bin-win-vulkan-x64.zip`，约 37MB），解压到 `llama_runtime/`
+2. 下载中文对话模型 GGUF（如 `qwen2.5-7b-instruct-q4_k_m-*.gguf`，约 4.4GB）放到 `models/`
+3. 直接重启本程序：会自动拉起 `llama-server`（`-ngl 99` 显卡全量卸载），并在 `127.0.0.1:8080` 提供 OpenAI 兼容接口
+
+### 方式二：Ollama
 
 ```powershell
-# 1. 安装 Ollama（官网下载安装包，默认装到 C 盘）
-# 2. 拉取中文对话模型（7B Q4 约 4.7GB，8GB 显存足够）
 ollama pull qwen2.5:7b
-# 3. 重新启动本程序，会自动检测并使用
 ```
 
-模型配置在 `assets/llm_config.json`，可改 `model` 字段换用更小/更大的模型（如 `qwen2.5:1.5b` 仅约 1GB）。
+程序会自动检测 `127.0.0.1:11434`，优先使用已就绪的后端。
+
+模型配置在 `assets/llm_config.json`：`provider` 支持 `llamacpp` / `ollama` / `openai_compatible`，`model` 指定模型名，显存吃紧时可换 `qwen2.5:1.5b` 这类小模型。
 
 ## 与 Open-LLM-VTuber 的配合
 

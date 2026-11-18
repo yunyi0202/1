@@ -1,8 +1,13 @@
 # 大体积桌宠核心与压缩包不入库
 core_vtuber/
+llama_runtime/
+models/
 *.zip
 *.7z
 *.rar
+*.gguf
+download_llm.log
+download_vtuber.ps1
 
 # Python 缓存
 __pycache__/

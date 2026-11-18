@@ -20,6 +20,7 @@ from core.oc_profile import (
     load_config, save_config, collect_from_input, save_prompt_files,
 )
 from core.llm_bridge import ChatEngine, load_config as load_llm_config, detect_backend
+from core import llama_runtime
 from memory.chat_memory import init_memory, save_chat, get_context, get_stats, clear_memory
 from interaction.pet_interaction import get_random_interaction
 from reminder.desktop_reminder import (
@@ -180,10 +181,15 @@ def main():
     print("\n✅ 模块2 - 角色 Prompt（assets/character_prompt.txt）")
     print("   已写入性格、外貌、说话风格、与用户的关系设定")
 
+    ok, msg, _ = detect_backend(load_llm_config())
+    if not ok and llama_runtime.find_server_exe() and llama_runtime.find_model():
+        print("\n正在启动本地推理服务（首次加载模型需要一点时间）……")
+        ok, msg = llama_runtime.start_server()
+
     engine = ChatEngine(oc, system_prompt)
     print("\n" + ("✅" if engine.available else "⚠️ ") + f" 模块3 - 对话大脑：{engine.status}")
     if engine.available:
-        print(f"   使用模型：{engine.cfg['model']}（完全本地运行，对话数据不出本机）")
+        print("   完全本地运行，对话数据不出本机")
     else:
         print("   当前为本地规则模式（只能答设定内话题）。")
         print("   想自由闲聊：安装 Ollama 后执行  ollama pull qwen2.5:7b  再重启本程序。")

@@ -17,13 +17,18 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(BASE_DIR, "assets", "llm_config.json")
 
 DEFAULT_CONFIG = {
-    "provider": "ollama",
-    "base_url": "http://127.0.0.1:11434",
-    "model": "qwen2.5:7b",
+    "provider": "llamacpp",
+    "base_url": "http://127.0.0.1:8080/v1",
+    "model": "qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf",
     "temperature": 0.85,
     "max_tokens": 220,
-    "timeout": 60,
+    "timeout": 90,
 }
+
+PROVIDER_CANDIDATES = [
+    ("llamacpp", "http://127.0.0.1:8080/v1"),
+    ("ollama", "http://127.0.0.1:11434"),
+]
 
 
 def load_config():
@@ -58,24 +63,41 @@ def _http_get(url, timeout=5):
 
 
 def detect_backend(cfg=None):
-    """检测可用后端，返回 (可用?, 说明, 已安装的模型列表)"""
+    """检测可用后端，返回 (可用?, 说明, 已安装的模型列表)
+
+    依次尝试：配置里的后端 → 其他已知后端（llama.cpp 8080 / Ollama 11434）
+    """
     cfg = cfg or load_config()
-    provider = cfg.get("provider", "ollama")
-    try:
-        if provider == "ollama":
-            tags = _http_get(cfg["base_url"].rstrip("/") + "/api/tags")
-            models = [m.get("name", "") for m in tags.get("models", [])]
-            if not models:
-                return False, "Ollama 已运行，但还没有下载任何模型", []
-            return True, f"Ollama 就绪，已安装模型：{'、'.join(models[:5])}", models
-        # OpenAI 兼容
-        models = _http_get(cfg["base_url"].rstrip("/") + "/v1/models")
-        names = [m.get("id", "") for m in models.get("data", [])]
-        return True, f"兼容接口就绪，模型：{'、'.join(names[:5])}", names
-    except urllib.error.URLError:
-        return False, "未检测到本地模型服务（Ollama 未启动或未安装）", []
-    except Exception as e:
-        return False, f"模型服务检测失败：{e}", []
+    order = [(cfg.get("provider", "llamacpp"), cfg.get("base_url", ""))]
+    for provider, base in PROVIDER_CANDIDATES:
+        if provider != order[0][0]:
+            order.append((provider, base))
+
+    last_error = ""
+    for provider, base in order:
+        base = (base or "").rstrip("/")
+        if not base:
+            continue
+        try:
+            if provider == "ollama":
+                tags = _http_get(base + "/api/tags", timeout=4)
+                models = [m.get("name", "") for m in tags.get("models", [])]
+                if models:
+                    cfg["provider"], cfg["base_url"] = "ollama", base
+                    return True, f"Ollama 就绪：{'、'.join(models[:5])}", models
+                last_error = "Ollama 运行中但没有下载模型"
+                continue
+            resp = _http_get(base + "/models", timeout=4)
+            names = [m.get("id", "") for m in resp.get("data", [])]
+            if names:
+                cfg["provider"], cfg["base_url"] = provider, base
+                return True, f"{provider} 本地服务就绪：{'、'.join(os.path.basename(n) for n in names[:3])}", names
+            last_error = f"{provider} 服务已启动但未加载模型"
+        except urllib.error.URLError:
+            last_error = last_error or "未检测到本地模型服务"
+        except Exception as e:
+            last_error = f"检测失败：{e}"
+    return False, last_error or "未检测到本地模型服务", []
 
 
 def chat(messages, cfg=None):
@@ -105,7 +127,8 @@ def chat(messages, cfg=None):
         "temperature": cfg.get("temperature", 0.85),
         "max_tokens": cfg.get("max_tokens", 220),
     }
-    result = _http_post(base + "/v1/chat/completions", payload, cfg.get("timeout", 60))
+    url = base + "/chat/completions" if base.endswith("/v1") else base + "/v1/chat/completions"
+    result = _http_post(url, payload, cfg.get("timeout", 60))
     return result["choices"][0]["message"]["content"].strip()
 
 
