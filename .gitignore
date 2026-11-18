@@ -1,0 +1,19 @@
+# 大体积桌宠核心与压缩包不入库
+core_vtuber/
+*.zip
+*.7z
+*.rar
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# 个人聊天记录与提醒（可选保留，先忽略隐私）
+memory/chat_history.json
+reminder/reminders.json
