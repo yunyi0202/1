@@ -7,6 +7,8 @@ models/
 *.rar
 *.gguf
 download_llm.log
+download_model.log
+verify_log.txt
 download_vtuber.ps1
 
 # Python 缓存
