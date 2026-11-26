@@ -10,6 +10,7 @@
 
 import atexit
 import faulthandler
+import functools
 import html
 import json
 import logging
@@ -621,6 +622,29 @@ class ChatWindow(QWidget):
         self.hide()
 
 
+def _safe(fn):
+    """菜单 / 按钮回调的保护罩。
+
+    PyQt6 里槽函数抛出未捕获异常，Qt 会调用 qFatal 直接结束进程——用户侧只看到
+    「桌宠突然消失」，日志里一行 traceback。套上这层之后：异常只记日志 + 气泡说一句，
+    桌宠继续活着，不至于因为一个小 bug 整个崩掉。
+    """
+
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return fn(self, *args, **kwargs)
+        except Exception as exc:      # noqa: BLE001
+            logger.exception("菜单操作失败：%s", exc)
+            try:
+                self.bubble.say("这步我没做成，已经记到日志里了。", self, 4000)
+            except Exception:         # noqa: BLE001
+                pass
+            return None
+
+    return wrapper
+
+
 class PetWindow(QWidget):
     def __init__(self, character_id=None):
         super().__init__(
@@ -1050,6 +1074,7 @@ class PetWindow(QWidget):
         else:
             self.bubble.say("本地模型没起来，我先用规则回复陪你。", self, 6000)
 
+    @_safe
     def open_chat(self):
         if self.chat_window is None:
             self.chat_window = ChatWindow(self)
@@ -1063,6 +1088,7 @@ class PetWindow(QWidget):
         self.chat_window.raise_()
         self.chat_window.activateWindow()
 
+    @_safe
     def interact(self):
         """点一下：随机来一个表情 + 配套动作 + 对应的话"""
         available = [name for name in EXPRESSIONS if name in self._expressions]
@@ -1176,6 +1202,7 @@ class PetWindow(QWidget):
         menu.addAction(quit_action)
         menu.exec(event.globalPos())
 
+    @_safe
     def do_expression(self, name):
         """右键菜单里指定的表情：表情 + 配套动作 + 对应台词"""
         info = EXPRESSIONS.get(name)
@@ -1190,6 +1217,7 @@ class PetWindow(QWidget):
         logger.info("菜单表情 %s（动作 %s）：%s", info["label"], info["action"], line)
         save_chat("[表情]", line, "expression")
 
+    @_safe
     def open_expression_panel(self):
         """打开表情面板小窗口；已经开着就刷新内容并置顶"""
         try:
@@ -1204,6 +1232,7 @@ class PetWindow(QWidget):
         self._expr_panel.show_near_pet()
         logger.info("已打开表情面板")
 
+    @_safe
     def toggle_voice(self, checked):
         """开关朗读。第一次打开时说一句，确认真的有声音。"""
         speech.set_enabled(checked)
@@ -1213,6 +1242,7 @@ class PetWindow(QWidget):
         else:
             self.bubble.say("那我先闭麦啦。", self, 2600)
 
+    @_safe
     def remember_thing(self):
         """手动教它记一件事：一句「我每天早上七点半起床」就够了"""
         text, ok = QInputDialog.getText(
@@ -1229,6 +1259,7 @@ class PetWindow(QWidget):
         else:
             self.bubble.say("这个我已经记着了～", self, 3200)
 
+    @_safe
     def review_memory(self):
         """看看它记住了多少条"""
         facts = long_term.all_facts()
@@ -1243,6 +1274,7 @@ class PetWindow(QWidget):
             head += "（下面只显示最近 40 条）"
         QMessageBox.information(self, "它的记性", head + "\n\n" + "\n".join(lines))
 
+    @_safe
     def clear_memory(self):
         if not long_term.count():
             self.bubble.say("现在什么都没记住呢。", self, 3000)
@@ -1259,9 +1291,12 @@ class PetWindow(QWidget):
         long_term._write(data)
         self.bubble.say("好，都忘掉了。", self, 3000)
 
+    @_safe
     def open_creator_panel(self):
         """打开创作台并选中当前角色，直接改设定，保存即可生效。"""
-        char_id = self.character_id or slug(self.oc.get("name") or "")
+        # slug() 收的是人设字典，传名字字符串会 AttributeError；
+        # 这个异常在 PyQt6 里会把整个进程 abort，表现为「桌宠突然消失」
+        char_id = self.character_id or slug(self.oc)
         python_exe = sys.executable
         executable = (python_exe.replace("python.exe", "pythonw.exe")
                       if python_exe.endswith("python.exe") else python_exe)
@@ -1273,6 +1308,7 @@ class PetWindow(QWidget):
         except Exception as exc:      # noqa: BLE001
             logger.error("打开创作台失败：%s", exc)
 
+    @_safe
     def do_action(self, key):
         """菜单里手动让桌宠做一个动作"""
         self._motion.play(key)
