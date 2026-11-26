@@ -8,7 +8,9 @@
 
 import faulthandler
 import logging
+import hashlib
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -17,7 +19,7 @@ import traceback
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
 
-from PyQt6.QtCore import Qt, QSize
+from PyQt6.QtCore import Qt, QSize, QThread, pyqtSignal
 from PyQt6.QtGui import QIcon, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
@@ -33,6 +35,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QProgressDialog,
     QAbstractScrollArea,
     QScrollArea,
     QSizePolicy,
@@ -65,6 +68,73 @@ FIELDS = [
 MULTILINE_KEYS = {key for key, _, multi, _ in FIELDS if multi}
 
 
+def _same_image(path_a, path_b):
+    """两张图内容是否一致（换图判断用；比读像素便宜，比只看大小可靠）"""
+    try:
+        if os.path.getsize(path_a) != os.path.getsize(path_b):
+            return False
+        digests = []
+        for path in (path_a, path_b):
+            sha = hashlib.sha1()
+            with open(path, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1 << 20), b""):
+                    sha.update(chunk)
+            digests.append(sha.hexdigest())
+        return digests[0] == digests[1]
+    except OSError:
+        return False
+
+
+class ExpressionRebuildWorker(QThread):
+    """按当前立绘重新定位五官 + 重画表情贴图。
+
+    两步是必须连着做的：make_face_rig 测眼睛位置写 face.json，
+    make_expressions 再用它算嘴、眉、腮红和符号的坐标。
+    """
+
+    done = pyqtSignal(bool, str)
+
+    def __init__(self, char_id, parent=None):
+        super().__init__(parent)
+        self.char_id = char_id
+
+    def _run_script(self, name):
+        script = os.path.join(BASE_DIR, "tools", name)
+        result = subprocess.run(
+            [sys.executable, script, "--character", self.char_id],
+            capture_output=True, text=True, timeout=600, cwd=BASE_DIR,
+            errors="replace",
+        )
+        return result.returncode == 0, (result.stdout or "") + (result.stderr or "")
+
+    def _backup(self):
+        """先把旧的表情与五官参数挪一份：重画中途失败还能拿回来"""
+        folder = character_store.char_dir(self.char_id)
+        backup = os.path.join(folder, "_face_prev")
+        try:
+            if os.path.isdir(backup):
+                shutil.rmtree(backup)
+            os.makedirs(backup, exist_ok=True)
+            for name in ("face", "expressions"):
+                source = os.path.join(folder, name)
+                if os.path.isdir(source):
+                    shutil.copytree(source, os.path.join(backup, name))
+        except OSError:
+            pass
+
+    def run(self):
+        self._backup()
+        ok, output = self._run_script("make_face_rig.py")
+        if not ok:
+            self.done.emit(False, "定位五官失败：\n" + output[-600:])
+            return
+        ok, output = self._run_script("make_expressions.py")
+        if not ok:
+            self.done.emit(False, "画表情失败：\n" + output[-600:])
+            return
+        self.done.emit(True, output[-200:])
+
+
 class CreatorPanel(QWidget):
     def __init__(self, initial_id=None):
         super().__init__()
@@ -84,6 +154,7 @@ class CreatorPanel(QWidget):
 
         self.current_id = None
         self.pending_sprite = None
+        self._expr_worker = None
         self.pending_refs = []      # 本次新选的参考图（绝对路径）
         self.saved_refs = []        # 已存进角色目录的参考图（相对路径）
         self.fields = {}
@@ -177,7 +248,9 @@ class CreatorPanel(QWidget):
         ref_btn.clicked.connect(self.add_references)
         clear_ref_btn = QPushButton("清空参考图")
         clear_ref_btn.clicked.connect(self.clear_references)
-        for button in (pick_btn, cut_btn, ref_btn, clear_ref_btn, generate_btn):
+        rebuild_btn = QPushButton("按当前立绘重画表情")
+        rebuild_btn.clicked.connect(lambda: self.rebuild_expressions())
+        for button in (pick_btn, cut_btn, ref_btn, clear_ref_btn, generate_btn, rebuild_btn):
             button.setMinimumWidth(0)
             button.setMaximumWidth(280)
             button.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
@@ -187,6 +260,14 @@ class CreatorPanel(QWidget):
         self.use_ref_check.setChecked(True)
         self.use_ref_check.setMaximumWidth(280)
         actions.addWidget(self.use_ref_check)
+
+        self.trim_check = QCheckBox("生成图里带小头像框，抠底时裁掉")
+        self.trim_check.setToolTip(
+            "AI 有时会在右上角画一个原图缩略框。勾上后抠底会把这部分整块裁掉，"
+            "避免桌面上多出一个迷你角色。"
+        )
+        self.trim_check.setMaximumWidth(280)
+        actions.addWidget(self.trim_check)
 
         self.ref_hint = QLabel("参考图：未添加（可选）")
         self.ref_hint.setObjectName("hint")
@@ -407,6 +488,18 @@ class CreatorPanel(QWidget):
         if existing.get("sprite"):
             config["sprite"] = existing["sprite"]
 
+        # 换立绘：旧图先留一份，表情坐标失效时能退回去
+        sprite_replaced = False
+        if self.pending_sprite:
+            old_path = character_store.sprite_path(char_id)
+            if os.path.exists(old_path):
+                backup = os.path.join(character_store.char_dir(char_id), "sprite_prev.png")
+                try:
+                    shutil.copy2(old_path, backup)
+                except OSError:
+                    pass
+                sprite_replaced = not _same_image(old_path, self.pending_sprite)
+
         # 参考图：新选的复制进角色目录；没新选就沿用已存的
         os.makedirs(character_store.char_dir(char_id), exist_ok=True)
         if self.pending_refs:
@@ -443,6 +536,58 @@ class CreatorPanel(QWidget):
                 else:
                     tip = f"「{display}」的设定已保存。桌宠现在没在运行，打开后就是新设定。"
             self.status.setText(tip)
+
+        if sprite_replaced:
+            self._ask_rebuild_expressions(char_id)
+
+    # ------------------------------------------------------------ 换形象后重建表情
+
+    def _ask_rebuild_expressions(self, char_id):
+        """立绘换了，五官贴图必须重画：贴图坐标是按旧立绘算的，只按宽度缩放必然错位"""
+        folder = character_store.char_dir(char_id)
+        if not os.path.isdir(os.path.join(folder, "expressions")):
+            return          # 本来就没做过表情，不用问
+        answer = QMessageBox.question(
+            self, "表情要重画吗",
+            "立绘换了，之前的表情贴图是按旧立绘的五官位置画的，\n"
+            "直接套上去眉毛和嘴会错位。\n\n"
+            "现在按新立绘重新定位五官、重画 11 张表情吗？（约 1 分钟）\n"
+            "旧立绘留在 sprite_prev.png，不满意可以换回去。",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            self.status.setText("表情没重画，暂时会错位：右侧「重画表情」可随时补上")
+            return
+        self.rebuild_expressions(char_id)
+
+    def rebuild_expressions(self, char_id=None):
+        char_id = char_id or self.current_id
+        if not char_id:
+            return
+        if not character_store.first_existing_sprite(char_id):
+            QMessageBox.warning(self, "还没有立绘", "先选一张立绘并保存，再来重画表情。")
+            return
+        progress = QProgressDialog("正在按新立绘重新定位五官……", "取消", 0, 0, self)
+        progress.setWindowTitle("重画表情")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.show()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+
+        self._expr_worker = ExpressionRebuildWorker(char_id, self)
+        self._expr_worker.done.connect(
+            lambda ok, message: self._on_expressions_rebuilt(char_id, ok, message, progress))
+        self._expr_worker.start()
+
+    def _on_expressions_rebuilt(self, char_id, ok, message, progress):
+        QApplication.restoreOverrideCursor()
+        progress.close()
+        if not ok:
+            QMessageBox.warning(self, "表情重画失败", message)
+            return
+        if char_id == character_store.active_id():
+            restart_desktop_pet(char_id)
+        self.status.setText("表情已按新立绘重画完成")
+        QMessageBox.information(self, "表情已更新", "11 张表情已按新立绘重画，桌宠已重启。")
         return char_id
 
     def launch_pet(self):
@@ -555,9 +700,12 @@ class CreatorPanel(QWidget):
         self.status.setText("正在抠图……")
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
+            cmd = [sys.executable, script, source, target]
+            if self.trim_check.isChecked():
+                cmd.append("--trim-inset")
             result = subprocess.run(
-                [sys.executable, script, source, target],
-                capture_output=True, text=True, timeout=180, cwd=BASE_DIR,
+                cmd, capture_output=True, text=True, timeout=180, cwd=BASE_DIR,
+                errors="replace",
             )
         except Exception as exc:  # noqa: BLE001
             QApplication.restoreOverrideCursor()
