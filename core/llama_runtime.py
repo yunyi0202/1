@@ -10,13 +10,15 @@ import glob
 import json
 import os
 import subprocess
+
+from core import sysinfo
 import time
 import urllib.request
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUNTIME_DIR = os.path.join(BASE_DIR, "llama_runtime")
 MODEL_DIR = os.path.join(BASE_DIR, "models")
-PORT = 8080
+PORT = 8090
 BASE_URL = f"http://127.0.0.1:{PORT}/v1"
 
 _proc = None
@@ -70,6 +72,14 @@ def start_server(model_path=None, gpu_layers=99, ctx=4096):
     if not model_path:
         return False, "未找到 GGUF 模型文件（models 目录为空）"
 
+    avail = sysinfo.available_mb()
+    # 加载 Qwen 7B 实测要吃掉约 3GB 系统内存，低于这个数会直接触发系统内存告警
+    if avail is not None and avail < 2800:
+        return False, (
+            f"可用内存只剩 {avail}MB（加载模型约需 3000MB）。"
+            "先关掉浏览器/游戏/ComfyUI 等程序再启动桌宠"
+        )
+
     args = [
         exe,
         "-m", model_path,
@@ -92,7 +102,10 @@ def start_server(model_path=None, gpu_layers=99, ctx=4096):
 
     for _ in range(90):
         if is_server_up():
-            return True, f"本地推理服务已启动（模型 {os.path.basename(model_path)}）"
+            # mmap 加载完会有 1-2GB 文件页留在工作集里，刷一次立刻还回去
+            freed = sysinfo.trim_working_set()
+            note = f"，回收 {freed}MB 工作集" if freed else ""
+            return True, f"本地推理服务已启动（模型 {os.path.basename(model_path)}{note}）"
         if _proc.poll() is not None:
             return False, "llama-server 进程已退出，可能是显存不足或模型文件损坏"
         time.sleep(1)

@@ -20,6 +20,7 @@ from core.oc_profile import (
     load_config, save_config, collect_from_input, save_prompt_files,
 )
 from core.llm_bridge import ChatEngine, load_config as load_llm_config, detect_backend
+from core.emotion_tags import TagStreamFilter, split_tags
 from core import llama_runtime
 from memory.chat_memory import init_memory, save_chat, get_context, get_stats, clear_memory
 from interaction.pet_interaction import get_random_interaction
@@ -164,9 +165,27 @@ def chat_loop(oc, engine):
             continue
 
         history = get_context(limit=8)
-        reply, source = engine.reply(raw, history)
+        reply, source = "", "rule"
+        if engine.available and engine.cfg.get("stream", True):
+            pieces, printer = [], TagStreamFilter()
+            try:
+                print(f"{oc['name']}：", end="", flush=True)
+                for piece in engine.stream(raw, history):
+                    pieces.append(piece)
+                    text = printer.feed(piece)
+                    if text:
+                        print(text, end="", flush=True)
+                print(printer.flush())
+                reply, emo, act = split_tags("".join(pieces))
+                engine.last_emotion, engine.last_action = emo, act
+                source = "llm" if reply else "rule"
+            except Exception as exc:
+                print(f"\n（流式中断，改用普通请求：{exc}）")
+                reply = ""
+        if not reply:
+            reply, source = engine.reply(raw, history)
+            print(f"{oc['name']}：{reply}")
         save_chat(raw, reply, source)
-        print(f"{oc['name']}：{reply}")
 
 
 def main():
@@ -192,7 +211,8 @@ def main():
         print("   完全本地运行，对话数据不出本机")
     else:
         print("   当前为本地规则模式（只能答设定内话题）。")
-        print("   想自由闲聊：安装 Ollama 后执行  ollama pull qwen2.5:7b  再重启本程序。")
+        print("   想自由闲聊：确认 llama_runtime/ 和 models/ 已放好运行时与 GGUF 模型后重启；")
+        print("                或安装 Ollama 后执行  ollama pull qwen2.5:7b  再重启本程序。")
 
     setup_reminders(oc)
 

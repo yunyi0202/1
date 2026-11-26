@@ -1,8 +1,11 @@
 {
   "provider": "llamacpp",
-  "base_url": "http://127.0.0.1:8080/v1",
-  "model": "qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf",
-  "temperature": 0.85,
+  "base_url": "http://127.0.0.1:8090/v1",
+  "model": "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+  "temperature": 0.72,
+  "top_p": 0.85,
+  "top_k": 30,
+  "repeat_penalty": 1.15,
   "max_tokens": 220,
   "timeout": 90
 }

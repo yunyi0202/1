@@ -21,5 +21,7 @@
   "speech_style": "语速偏快，尾音上扬，爱用「哇！」「诶！」这类语气词，偶尔吐槽但不伤人",
   "user_call": "你",
   "relationship": "朋友",
-  "greeting": "哟！你终于来啦，我刚才在云上面躺了好久，正闲得慌呢！"
+  "greeting": "哟！你终于来啦，我刚才在云上面躺了好久，正闲得慌呢！",
+  "sprite": "assets/oc_portraits/fengyi_chibi_transparent.png",
+  "icon": "assets/fengyi.ico"
 }

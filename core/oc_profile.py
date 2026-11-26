@@ -6,13 +6,104 @@
 2. 角色 System Prompt（给本地大模型 / Open-LLM-VTuber 用）
 """
 
+import glob
 import json
 import os
+import re
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(BASE_DIR, "assets", "oc_config.json")
 PROMPT_DIR = os.path.join(BASE_DIR, "assets")
 PORTRAIT_DIR = os.path.join(BASE_DIR, "assets", "oc_portraits")
+
+
+def slug(oc):
+    """把 OC 名字转成可以安全用于文件名的标识（保留中文，去掉非法字符）"""
+    name = (oc or {}).get("name") or "oc"
+    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", name).strip("_")
+    return cleaned or "oc"
+
+
+def pet_title(oc):
+    """桌宠窗口标题 / 快捷方式名，完全由角色名决定"""
+    return f"{(oc or {}).get('name') or 'OC'}桌宠"
+
+
+def find_sprite(oc):
+    """按优先级找一个可用的透明立绘。
+
+    1. 配置里显式写了 sprite 字段，直接用
+    2. {名字}_chibi_transparent.png / {名字}_transparent.png
+    3. 通用的 pet_sprite.png
+    4. 目录里只有一个 *_transparent.png 时就用它
+    """
+    explicit = (oc or {}).get("sprite")
+    if explicit:
+        path = explicit if os.path.isabs(explicit) else os.path.join(BASE_DIR, explicit)
+        if os.path.exists(path):
+            return path
+
+    name = slug(oc)
+    candidates = [
+        os.path.join(PORTRAIT_DIR, f"{name}_chibi_transparent.png"),
+        os.path.join(PORTRAIT_DIR, f"{name}_transparent.png"),
+        os.path.join(PORTRAIT_DIR, "pet_sprite.png"),
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def find_poses(character_id=None, sprite=None):
+    """角色目录下的姿势图：assets/characters/<id>/poses/*.png
+
+    返回 {动作名: 图片路径}，动作名就是文件名（bow.png -> "bow"）。
+    这些图需要与基础立绘同画布、同脚底基线（用 tools/prepare_pose.py 生成）。
+    """
+    from core.character_store import active_id, char_dir
+
+    ids = []
+    if character_id:
+        ids.append(character_id)
+    active = active_id()
+    if active and active not in ids:
+        ids.append(active)
+
+    found = {}
+    for cid in ids:
+        folder = os.path.join(char_dir(cid), "poses")
+        if not os.path.isdir(folder):
+            continue
+        for name in sorted(os.listdir(folder)):
+            if not name.lower().endswith(".png"):
+                continue
+            if name.startswith("_") or name.startswith("."):
+                continue
+            pose_name, _ = os.path.splitext(name)
+            # 烘焙图（bake_pose.py 产物）只是形变的快照，运行时用实时形变更连贯，
+            # 所以同名 .baked 存在时不当姿势图加载，只作为素材留着
+            if os.path.exists(os.path.join(folder, pose_name + ".baked")):
+                continue
+            found.setdefault(pose_name, os.path.join(folder, name))
+    return found
+
+
+def find_icon(oc):
+    """桌面快捷方式图标，优先角色同名 .ico"""
+    explicit = (oc or {}).get("icon")
+    if explicit:
+        path = explicit if os.path.isabs(explicit) else os.path.join(BASE_DIR, explicit)
+        if os.path.exists(path):
+            return path
+    for name in (f"{slug(oc)}.ico", "pet.ico"):
+        path = os.path.join(PROMPT_DIR, name)
+        if os.path.exists(path):
+            return path
+    # 兜底：assets 下只有一个 .ico 时用它
+    found = sorted(glob.glob(os.path.join(PROMPT_DIR, "*.ico")))
+    return found[0] if len(found) == 1 else None
+
 
 # 人设字段清单：用户录入时逐项询问
 FIELDS = [
@@ -32,6 +123,9 @@ FIELDS = [
 ]
 
 LIST_FIELDS = ("likes", "dislikes")
+
+# 可选资源字段：不从录入流程询问，但配置文件里写了就保留
+ASSET_FIELDS = ("sprite", "icon")
 
 
 def _as_text(value, default=""):
@@ -58,10 +152,29 @@ def normalize_config(raw):
     oc["relationship"] = oc["relationship"] or "朋友"
     oc["speech_style"] = oc["speech_style"] or "说话自然随意，像日常聊天"
     oc["greeting"] = oc["greeting"] or "哟！你来啦，今天过得怎么样？"
+    # 资源路径等可选字段原样保留，不被标准化丢掉
+    for extra in ASSET_FIELDS:
+        value = raw.get(extra)
+        if value:
+            oc[extra] = value
     return oc
 
 
+def load_character_config(char_id):
+    """读取角色库里指定角色的配置（不改变当前生效角色）"""
+    from core.character_store import load_raw
+
+    raw = load_raw(char_id)
+    return normalize_config(raw) if raw else None
+
+
 def load_config():
+    """读取当前生效角色；角色库为空时回退到旧的单角色配置"""
+    from core.character_store import active_character
+
+    raw = active_character()
+    if raw:
+        return normalize_config(raw)
     if not os.path.exists(CONFIG_PATH):
         return None
     try:
@@ -72,16 +185,25 @@ def load_config():
 
 
 def save_config(oc):
+    """写回当前生效角色，并镜像一份到旧的单角色路径"""
+    from core.character_store import active_id, ensure_seed, save_character
+
+    ensure_seed()
+    char_id = active_id() or slug(oc)
+    save_character(char_id, oc)
     os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(oc, f, ensure_ascii=False, indent=2)
 
 
 def build_portrait_prompt(oc):
-    """立绘提示词：外貌字段 + 统一画风前缀"""
+    """立绘提示词：Q版桌宠比例 + 外貌字段 + 固定的手背花纹校正"""
     return (
+        "chibi, Q-version, cute desktop mascot, big round head, small compact body, short limbs, "
         f"furry character, anthro, {oc['appearance']}, "
-        "flat color illustration, clean lineart, character reference sheet, white background"
+        "crescent moon marking on the BACK of the character's own left hand, "
+        "five-pointed star marking on the BACK of the character's own right hand, "
+        "flat color illustration, clean lineart, cel shading, character reference sheet, white background"
     )
 
 
@@ -109,7 +231,26 @@ def build_system_prompt(oc):
 2. 回答日常话题（今天吃了什么、心情怎么样、在做什么、几点睡的等）要像真人一样自然，可以反问、可以撒娇、可以吐槽，但要贴合设定。
 3. 只能基于上面的人设信息回答；问到设定里没有的内容时，用自己的性格自然地回应（比如好奇、猜一猜、说想试试），不要编造硬性事实。
 4. 回复保持简短口语化，一般 1-3 句，不要长篇大论、不要列表、不要加引号或旁白。
-5. 用户如果表达亲密、依赖、喜欢你之类的情绪，用符合关系设定（{oc['relationship']}）的方式回应，保持角色一贯的性格。"""
+5. 用户如果表达亲密、依赖、喜欢你之类的情绪，用符合关系设定（{oc['relationship']}）的方式回应，保持角色一贯的性格。
+
+【回复格式（很重要）】
+正文结束后，紧接着追加一个情绪标签和一个动作标签，格式必须完全一致，例如：<emo:happy><act:wag_tail>
+- 情绪只能从这里选：happy 开心 / excited 兴奋 / smug 得意 / shy 害羞 / surprised 惊讶 / confused 困惑 / sad 难过 / pout 委屈 / bitter 苦笑 / angry 生气 / sleepy 困 / neutral 平静
+- 动作只能从这里选：wag_tail 摇尾巴 / ear_twitch 抖耳朵 / nod 点头 / hop_twice 蹦两下 / shake_head 摇头 / bow 鞠躬 / stretch 伸懒腰 / droop 垂头 / sway 扭一下
+- 标签是给形象渲染用的，绝对不要写进正文，也不要在正文里提到标签。
+- 情绪必须跟着正文走：说累、说难过就用 sad / pout / bitter，认真解释就用 neutral，别一律 happy。
+- 动作要和情绪搭配，**不要连续几条都用 wag_tail**：平静、认真、难过时用 nod / droop / sway，只有兴奋才用 hop_twice。
+- 下面的示例只用来示范长度和标签写法，**不要照抄示例里的句子**，用自己的话说。
+
+【语气示例（只示范长度和标签格式，语气必须以上面的【说话风格】为准）】
+用户：外面下雨了。
+{oc['name']}：哦哦，那晾在外面的东西得收一下了吧？<emo:surprised><act:ear_twitch>
+用户：我明天要早起。
+{oc['name']}：那我今晚少吵你一点，别又赖床起不来。<emo:neutral><act:nod>
+用户：今天被老师说了，有点难受。
+{oc['name']}：唔……被说了肯定不好受。要不要跟我说说是怎么回事？<emo:sad><act:droop>
+用户：记得晚上提醒我早点睡。
+{oc['name']}：好，到点我叫你，别装没听见哦。<emo:neutral><act:nod>"""
 
 
 def save_prompt_files(oc):

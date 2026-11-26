@@ -13,6 +13,15 @@ from datetime import datetime
 MEMORY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chat_history.json")
 
 
+def set_memory_file(path):
+    """切换记忆文件（多角色时各自独立，避免聊天记录串味）"""
+    global MEMORY_FILE
+    MEMORY_FILE = path
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if not os.path.exists(path):
+        _write([])
+
+
 def _read():
     if not os.path.exists(MEMORY_FILE):
         return []
@@ -35,6 +44,9 @@ def init_memory():
         _write([])
 
 
+MAX_HISTORY = 3000
+
+
 def save_chat(user_input, oc_reply, source="rule"):
     history = _read()
     history.append({
@@ -43,6 +55,8 @@ def save_chat(user_input, oc_reply, source="rule"):
         "oc": oc_reply,
         "source": source,
     })
+    if len(history) > MAX_HISTORY:
+        history = history[-MAX_HISTORY:]
     _write(history)
 
 
