@@ -207,7 +207,7 @@ System = 人设 prompt
 
 代码里没有写死任何角色名，所有文案、窗口标题、单实例标识、立绘路径都由配置推导。
 
-**1. 新建角色**：打开 `creator_panel.py` →「＋ 新建」→ 填 13 项 → 保存
+**1. 新建角色**：打开 `creator_panel.py` →「＋ 新建」→ 填 13 项 + 选画风/物种 → 保存
 
 **2. 放立绘**：透明背景 PNG，命名为 `sprite.png` 放进角色目录，或在 `oc_config.json` 里写 `"sprite": "..."`。没有透明版就跑：
 
@@ -215,6 +215,8 @@ System = 人设 prompt
 python tools/make_transparent.py 原图.png 输出.png
 python tools/make_transparent.py 原图.png 输出.png --trim-inset   # 参考图带小头像框时
 ```
+
+没有现成立绘也可以让本地模型生成，见下一节。
 
 **3. 生成表情**（可选）：
 
@@ -235,6 +237,56 @@ python tools/make_shortcut.py --list / --remove
 
 ---
 
+## 本地生图（ComfyUI + SDXL）
+
+创作台右上「用本地模型生成（ComfyUI）」会按当前人设拼提示词，画一张白底全身立绘。
+
+### 参考图：可传可不传
+
+- 点「添加参考图…」选 1~3 张（正面 / 侧面 / 细节都行），保存时复制进 `assets/characters/<id>/refs/`
+- 勾上「生成时用参考图辅助」才会真的用；不勾就走纯文字生成
+- 生成时走 IP-Adapter，权重默认 **0.65**。给满 1.0 会压过文字描述——换个角色也会被画成参考图里的角色
+- 权重可在 `oc_config.json` 里改：`"reference_strength": 0.5`
+
+### 画风与物种
+
+表单最上面两行决定提示词结构，不再写死「兽人 + Q 版」：
+
+| 选项 | 可选值 |
+|---|---|
+| 画风 `art_style` | `chibi` Q 版 / `anime` 二次元 / `semi_real` 半写实 |
+| 物种 `species_kind` | `auto` 按设定猜 / `furry` 兽人 / `human` 人类 / `creature` 非人生物 |
+
+选 `auto` 时会从「种族 / 外貌 / 背景」里找关键词判断，判断错了就手动指定。
+
+### 提示词从哪来
+
+```
+取景（full body / solo / 白底）
++ 画风片段
++ 物种片段
++ 外貌（优先 appearance_en，没有就用 appearance）
++ 专属标记（markings）
+```
+
+- 中文外貌描述 CLIP 读不懂，所以留了 `appearance_en` / `markings_en` 两个可选字段，写了就用英文
+- 某个角色想手调提示词：在角色目录放 `portrait_prompt_en.txt`，它只对这个角色生效（旧版是全局的，会把所有角色画成同一个人）
+
+### 命令行
+
+```bash
+python tools/generate_portrait.py                 # 当前角色
+python tools/generate_portrait.py --refs a.png,b.png
+python tools/generate_portrait.py --no-reference  # 本次不用参考图
+python tools/generate_portrait.py --no-ipadapter
+```
+
+输出在 `assets/oc_portraits/local_<画风>_portrait_<时间>.png`，满意就「选择立绘图片…」选中它再保存。
+
+> 8GB 显存下 SDXL 单张约 30~60 秒；同时开着对话模型会抢显存，生图前建议先关桌宠。
+
+---
+
 ## 工具脚本
 
 **角色资源**
@@ -251,9 +303,9 @@ python tools/make_shortcut.py --list / --remove
 
 | 脚本 | 用途 |
 |---|---|
-| `tools/setup_comfyui.py` / `run_portrait.bat` | 部署 ComfyUI + SDXL，生成本地 Q 版立绘 |
+| `tools/setup_comfyui.py` / `run_portrait.bat` | 部署 ComfyUI + SDXL，生成本地立绘（画风可选） |
 | `tools/setup_ipadapter.py` | 安装 IP-Adapter，用参考图锁住角色长相 |
-| `tools/generate_portrait.py`、`tools/generate_pose.py` | 按提示词生成立绘 / 姿势 |
+| `tools/generate_portrait.py`、`tools/generate_pose.py` | 按人设生成立绘（可带参考图）/ 姿势 |
 
 **调试与预览**
 

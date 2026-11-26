@@ -21,6 +21,8 @@ from PyQt6.QtCore import Qt, QSize
 from PyQt6.QtGui import QIcon, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
+    QComboBox,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -40,7 +42,7 @@ from PyQt6.QtWidgets import (
 )
 
 from core import character_store, sysinfo
-from core.oc_profile import save_prompt_files
+from core.oc_profile import ART_STYLES, SPECIES_KINDS, save_prompt_files
 from memory.chat_memory import set_memory_file
 
 # 字段顺序：key -> (标签, 是否多行, 占位提示)
@@ -82,6 +84,8 @@ class CreatorPanel(QWidget):
 
         self.current_id = None
         self.pending_sprite = None
+        self.pending_refs = []      # 本次新选的参考图（绝对路径）
+        self.saved_refs = []        # 已存进角色目录的参考图（相对路径）
         self.fields = {}
 
         root = QHBoxLayout(self)
@@ -169,11 +173,27 @@ class CreatorPanel(QWidget):
         cut_btn.clicked.connect(self.make_transparent)
         generate_btn = QPushButton("用本地模型生成（ComfyUI）")
         generate_btn.clicked.connect(self.generate_portrait)
-        for button in (pick_btn, cut_btn, generate_btn):
+        ref_btn = QPushButton("添加参考图…（最多 3 张）")
+        ref_btn.clicked.connect(self.add_references)
+        clear_ref_btn = QPushButton("清空参考图")
+        clear_ref_btn.clicked.connect(self.clear_references)
+        for button in (pick_btn, cut_btn, ref_btn, clear_ref_btn, generate_btn):
             button.setMinimumWidth(0)
             button.setMaximumWidth(280)
             button.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
             actions.addWidget(button)
+
+        self.use_ref_check = QCheckBox("生成时用参考图辅助")
+        self.use_ref_check.setChecked(True)
+        self.use_ref_check.setMaximumWidth(280)
+        actions.addWidget(self.use_ref_check)
+
+        self.ref_hint = QLabel("参考图：未添加（可选）")
+        self.ref_hint.setObjectName("hint")
+        self.ref_hint.setWordWrap(True)
+        self.ref_hint.setMinimumWidth(0)
+        actions.addWidget(self.ref_hint)
+
         actions.addStretch(1)
         top.addLayout(actions, 1)
         layout.addLayout(top)
@@ -185,6 +205,18 @@ class CreatorPanel(QWidget):
         self.form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
         self.form.setHorizontalSpacing(12)
         self.form.setVerticalSpacing(8)
+        self.style_combo = QComboBox()
+        for key, label in ART_STYLES.items():
+            self.style_combo.addItem(label, key)
+        self.species_combo = QComboBox()
+        for key, label in SPECIES_KINDS.items():
+            self.species_combo.addItem(label, key)
+        for combo in (self.style_combo, self.species_combo):
+            combo.setMaximumWidth(280)
+            combo.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.form.addRow("画风", self.style_combo)
+        self.form.addRow("物种", self.species_combo)
+
         for key, label, multiline, placeholder in FIELDS:
             if multiline:
                 editor = QTextEdit()
@@ -280,8 +312,22 @@ class CreatorPanel(QWidget):
             else:
                 editor.setText(str(value))
         self.title_label.setText(f"{config.get('name') or char_id}")
+        self.pending_refs = []
+        self.saved_refs = list(config.get("references") or [])
+        if not self.saved_refs and config.get("reference"):
+            self.saved_refs = [config["reference"]]
+        self.use_ref_check.setChecked(config.get("use_reference") is not False)
+        self._set_combo(self.style_combo, config.get("art_style") or "chibi")
+        self._set_combo(self.species_combo, config.get("species_kind") or "auto")
+        self._refresh_ref_hint()
         self._refresh_preview(character_store.first_existing_sprite(char_id, config))
         self.status.setText(sysinfo.describe())
+
+    @staticmethod
+    def _set_combo(combo, key):
+        index = combo.findData(key)
+        if index >= 0:
+            combo.setCurrentIndex(index)
 
     def _refresh_preview(self, sprite_path):
         if sprite_path and os.path.exists(sprite_path):
@@ -313,6 +359,9 @@ class CreatorPanel(QWidget):
                 config[key] = parts
             else:
                 config[key] = value
+        config["art_style"] = self.style_combo.currentData() or "chibi"
+        config["species_kind"] = self.species_combo.currentData() or "auto"
+        config["use_reference"] = self.use_ref_check.isChecked()
         return config
 
     def new_character(self):
@@ -325,6 +374,12 @@ class CreatorPanel(QWidget):
                 editor.setText("")
         self.fields["user_call"].setText("你")
         self.fields["relationship"].setText("朋友")
+        self.pending_refs = []
+        self.saved_refs = []
+        self.use_ref_check.setChecked(True)
+        self._set_combo(self.style_combo, "chibi")
+        self._set_combo(self.species_combo, "auto")
+        self._refresh_ref_hint()
         self.title_label.setText("新建角色")
         self._refresh_preview(None)
         self.status.setText("填好名字和性格，再放一张透明立绘就行")
@@ -343,11 +398,22 @@ class CreatorPanel(QWidget):
         if existing.get("sprite"):
             config["sprite"] = existing["sprite"]
 
+        # 参考图：新选的复制进角色目录；没新选就沿用已存的
+        os.makedirs(character_store.char_dir(char_id), exist_ok=True)
+        if self.pending_refs:
+            saved = character_store.save_references(char_id, self.pending_refs)
+            config["references"] = saved or self.saved_refs
+        else:
+            config["references"] = self.saved_refs or existing.get("references") or []
+        if not config["references"]:
+            config.pop("references", None)
+
         # 编辑已有角色时不要抢走「当前角色」；只有新建才切过去
         character_store.save_character(
             char_id, config, sprite_source=self.pending_sprite, make_active=is_new)
         self.current_id = char_id
         self.pending_sprite = None
+        self.pending_refs = []
         self.reload_list(select_id=char_id)
 
         saved = character_store.load_raw(char_id) or {}
@@ -420,6 +486,40 @@ class CreatorPanel(QWidget):
 
     # ------------------------------------------------------------ 立绘相关
 
+    # ------------------------------------------------------------ 参考图
+
+    def add_references(self):
+        """选 1~3 张参考图，保存时复制进角色目录"""
+        room = 3 - len(self._all_refs())
+        if room <= 0:
+            QMessageBox.information(self, "已经有 3 张了", "参考图最多 3 张，先清空再加。")
+            return
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, f"选择参考图（还能加 {room} 张）", os.path.join(BASE_DIR, "assets"),
+            "图片 (*.png *.webp *.jpg *.jpeg)",
+        )
+        if not paths:
+            return
+        self.pending_refs.extend(paths[:room])
+        self._refresh_ref_hint()
+
+    def clear_references(self):
+        self.pending_refs = []
+        self.saved_refs = []
+        self._refresh_ref_hint()
+
+    def _all_refs(self):
+        return list(self.saved_refs) + [os.path.basename(p) for p in self.pending_refs]
+
+    def _refresh_ref_hint(self):
+        items = self._all_refs()
+        if not items:
+            self.ref_hint.setText("参考图：未添加（可选，用来锁住配色和花纹）")
+            return
+        names = "、".join(items[:3])
+        tail = "（保存后生效）" if self.pending_refs else ""
+        self.ref_hint.setText(f"参考图 {len(items)} 张：{names}{tail}")
+
     def pick_sprite(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "选择立绘图片", os.path.join(BASE_DIR, "assets"),
@@ -475,9 +575,18 @@ class CreatorPanel(QWidget):
                 "建议先关掉对话桌宠或浏览器，再回来生成。",
             )
             return
+        style_label = self.style_combo.currentText()
+        refs = self._all_refs()
+        if refs and self.use_ref_check.isChecked():
+            ref_text = f"参考图 {len(refs)} 张（{', '.join(refs[:3])}）会约束配色与花纹"
+        elif refs:
+            ref_text = "已关闭参考图，这次按文字描述生成"
+        else:
+            ref_text = "没有参考图，按文字描述生成"
         if QMessageBox.question(
             self, "本地生成立绘",
-            "会用 ComfyUI + SDXL 按当前人设生成 Q 版立绘，首次启动需要等一会儿。\n继续吗？",
+            f"用 ComfyUI + SDXL 生成「{style_label}」立绘，首次启动要等一会儿。\n\n"
+            f"{ref_text}。\n继续吗？",
         ) != QMessageBox.StandardButton.Yes:
             return
         self.status.setText("正在调用本地 ComfyUI，可能要几分钟……")
@@ -495,7 +604,9 @@ class CreatorPanel(QWidget):
         self.status.setText("生成结束，看输出目录 assets/oc_portraits/")
         QMessageBox.information(
             self, "生成结束",
-            (result.stdout or "")[-800:] + "\n\n下一步：把生成的图「选择立绘图片…」并保存。",
+            (result.stdout or "")[-800:]
+            + "\n\n下一步：满意就点「选择立绘图片…」选中它并保存；"
+              "不满意可以调人设再生成一次。",
         )
 
 

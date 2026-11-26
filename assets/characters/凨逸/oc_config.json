@@ -22,5 +22,12 @@
   "user_call": "伙伴",
   "relationship": "好朋友",
   "greeting": "哟！你终于来啦，我刚才在云上面躺了好久，正闲得慌呢！",
-  "sprite": "assets\\characters\\凨逸\\sprite.png"
+  "sprite": "assets\\characters\\凨逸\\sprite.png",
+  "markings": "crescent moon marking on the back of the character own left hand, five-pointed star marking on the back of the right hand, yellow four-pointed stars on both arms, yellow tornado swirl marking on the forehead",
+  "art_style": "chibi",
+  "species_kind": "furry",
+  "use_reference": true,
+  "references": [
+    "assets/oc_portraits/fengyi_chibi_ref.png"
+  ]
 }

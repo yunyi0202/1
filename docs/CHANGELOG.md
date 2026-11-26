@@ -84,3 +84,48 @@
 - 重做为 9 层互斥素材：前层从后层挖走、底层补色，重合成色差 0.04/255，6 组变形压力测试不露白洞
 - 说明书 `docs/LIVE2D_绑骨说明.md`：变形器层级、8 个参数、眨眼、导出的逐步操作
 - 未完成：`.moc3` 需要在 Cubism 里手工拖变形器，尚未产出
+
+---
+
+## 2026-11-27 生图：支持上传参考图，去掉「只能是兽人」
+
+### 加的能力
+
+- 创作台新增「添加参考图…（最多 3 张）」+「生成时用参考图辅助」勾选；保存时复制进
+  `assets/characters/<id>/refs/`，配置写 `references`（旧的单张 `reference` 仍兼容）
+- 多张参考图串成 IP-Adapter 链，权重按张数开方均分
+- 参考图权重从写死的 1.0 改成可配 `reference_strength`，默认 0.65。
+  实测 1.0 会把文字描述完全压掉：给一个人类角色的设定，出来的是参考图里那只兽人
+- 画风 `art_style`（chibi / anime / semi_real）与物种 `species_kind`
+  （auto / furry / human / creature）进了创作台表单，按选择拼提示词与负面词
+
+### 修掉的写死
+
+| 位置 | 原状 | 现状 |
+|---|---|---|
+| `build_portrait_prompt` | 写死 `furry character, anthro`，还把「左手背月亮、右手背星星」焊在通用函数里 | 取景 + 画风 + 物种 + 外貌 + `markings` 拼装 |
+| `NEGATIVE_PROMPT` | 写死禁止 `human / human face / anime girl / armor` | 按物种生成：兽人禁人脸，人类禁兽耳兽尾，非人生物只压畸形 |
+| `read_positive_prompt` | 优先读全局 `portrait_prompt_en.txt`（只属于凨逸） | 只认角色目录里的同名文件，否则按人设现拼 |
+| 中文外貌直接进提示词 | CLIP 读不懂 | 支持 `appearance_en` / `markings_en`，有就用英文 |
+| 出图后缀写死 `cute chibi mascot` | 半写实也被加成 Q 版 | 按画风给不同后缀 |
+
+### 顺带修的 bug
+
+- `normalize_config` 用 `if value` 过滤可选字段，导致 `use_reference: False` 被丢掉，
+  勾掉了参考图照样会用
+- 起 ComfyUI 时读子进程输出用 utf-8 解码 GBK 内容，抛 `UnicodeDecodeError`
+- 立绘取景不稳定：把 `full body / solo / white background` 提到提示词最前面，
+  负面词补 `upper body / multiple views / reference sheet`，实测从「三人三视图」收敛到单人全身
+
+### 实测
+
+同一个模型（SDXL base）、同一台机器（8GB）：
+
+- 人类 / 二次元：黑发校服少年，单人全身，浅白背景 ✅
+- 兽人 / Q 版 + 参考图 0.65：蓝毛白腹、金色眼睛、手臂星星，与参考角色一致 ✅
+- 兽人 / 二次元 + 参考图 1.0（旧默认）：被参考图完全覆盖 ❌ → 已降权
+
+### 还没解决
+
+SDXL base 对「纯白背景」和「严格全身」只能做到七八成，偶尔仍会给灰底或压到膝盖。
+要稳定出图需要换底模（二次元或兽人微调的 SDXL），或对同一角色训 LoRA。

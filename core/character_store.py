@@ -60,6 +60,44 @@ def sprite_path(char_id):
     return os.path.join(char_dir(char_id), "sprite.png")
 
 
+def refs_dir(char_id):
+    return os.path.join(char_dir(char_id), "refs")
+
+
+def save_references(char_id, sources, limit=3):
+    """把参考图复制进角色目录的 refs/，返回相对项目根的路径列表。
+
+    只负责落盘，不写配置；调用方拿到返回值再写进 oc_config.json。
+    """
+    folder = refs_dir(char_id)
+    os.makedirs(folder, exist_ok=True)
+    saved = []
+    for index, source in enumerate(list(sources)[:limit], start=1):
+        if not source or not os.path.exists(source):
+            continue
+        ext = os.path.splitext(source)[1].lower() or ".png"
+        target = os.path.join(folder, f"ref_{index}{ext}")
+        shutil.copy2(source, target)
+        saved.append(os.path.relpath(target, BASE_DIR))
+    return saved
+
+
+def reference_paths(char_id, config=None):
+    """角色可用的参考图绝对路径：新字段 references 优先，兼容旧 reference"""
+    config = config if config is not None else (load_raw(char_id) or {})
+    found = []
+    for item in config.get("references") or []:
+        path = item if os.path.isabs(item) else os.path.join(BASE_DIR, item)
+        if os.path.exists(path):
+            found.append(path)
+    legacy = config.get("reference")
+    if legacy:
+        path = legacy if os.path.isabs(legacy) else os.path.join(BASE_DIR, legacy)
+        if os.path.exists(path) and path not in found:
+            found.append(path)
+    return found
+
+
 # ---------------------------------------------------------------- 旧版迁移
 
 def ensure_seed():

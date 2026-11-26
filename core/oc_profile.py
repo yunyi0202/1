@@ -111,6 +111,7 @@ FIELDS = [
     ("species", "种族 / 来历"),
     ("personality", "性格特点"),
     ("appearance", "外貌特征（毛色、花纹、眼睛、体型、特殊标记）"),
+    ("markings", "专属标记（花纹具体位置、配饰、纹样，可留空）"),
     ("background", "背景设定（住在哪、有什么能力）"),
     ("likes", "喜欢的事物（多个用逗号分隔）"),
     ("dislikes", "讨厌的事物（多个用逗号分隔）"),
@@ -125,7 +126,107 @@ FIELDS = [
 LIST_FIELDS = ("likes", "dislikes")
 
 # 可选资源字段：不从录入流程询问，但配置文件里写了就保留
-ASSET_FIELDS = ("sprite", "icon")
+ASSET_FIELDS = (
+    "sprite", "icon",
+    "reference", "references", "use_reference",   # 生图参考图
+    "art_style", "species_kind",                  # 生图画风 / 物种
+    "appearance_en", "markings_en",               # 可选：英文外貌，给 CLIP 更准
+)
+
+# 画风：决定提示词前缀与细节描述
+ART_STYLES = {
+    "chibi": "Q 版（大头小身，适合桌宠）",
+    "anime": "二次元立绘",
+    "semi_real": "半写实",
+}
+
+# 物种：auto 时按「种族 / 外貌 / 背景」里的关键词猜
+SPECIES_KINDS = {
+    "auto": "按设定自动判断",
+    "furry": "兽人 / 拟人动物",
+    "human": "人类",
+    "creature": "非人生物（龙、精灵、机械等）",
+}
+
+_STYLE_PROMPT = {
+    "chibi": (
+        "chibi, Q-version, cute desktop mascot, big round head, small compact body, "
+        "short limbs, super deformed, full body, standing, front view, feet visible, "
+        "solo, single character"
+    ),
+    "anime": (
+        "anime style, full body character illustration, clean lineart, cel shading, "
+        "standing pose, facing viewer, solo, single character"
+    ),
+    "semi_real": (
+        "semi-realistic character illustration, detailed texture, soft studio lighting, "
+        "full body, high detail, solo, single character"
+    ),
+}
+
+_SUBJECT_PROMPT = {
+    "furry": "anthro furry character, animal ears and tail, non-human face",
+    "human": "human character, human face, human skin",
+    "creature": "non-human creature character, original species design",
+}
+
+# 关键词顺序有意义：先认兽人（「兽人」里含「人」，必须先命中），再非人生物，最后人类
+_SPECIES_KEYS = {
+    "furry": (
+        "兽人", "兽", "毛", "尾", "狼", "狐", "猫", "犬", "兔", "熊", "虎", "狮",
+        "鹿", "羊", "鼠", "furry", "anthro", "kemono", "兽娘", "兽设",
+    ),
+    "creature": (
+        "龙", "精灵", "恶魔", "天使", "机械", "机器人", "妖精", "怪物", "异形",
+        "史莱姆", "金属", "机体", "仿生", "义体", "半神", "兽化体",
+        "dragon", "elf", "demon", "robot", "slime", "android", "cyborg",
+    ),
+    "human": (
+        "人类", "人", "少年", "少女", "学生", "上班族", "骑士", "王子", "公主",
+        "human", "boy", "girl",
+    ),
+}
+
+_STYLE_TAIL = {
+    "chibi": (
+        "flat color illustration, clean lineart, cel shading, solid white background, "
+        "isolated on white, no background scenery"
+    ),
+    "anime": (
+        "clean lineart, cel shading, full body from head to toe, solid white background, "
+        "isolated on white, no background scenery"
+    ),
+    "semi_real": (
+        "detailed rendering, full body from head to toe, solid white background, "
+        "isolated on white, no background scenery"
+    ),
+}
+
+
+def _as_text(value, default=""):
+    if isinstance(value, list):
+        return "、".join(str(v) for v in value)
+    return str(value).strip() if value else default
+
+
+def resolve_species_kind(oc):
+    """确定物种分类：优先用手动设置，auto 时按文本关键词猜"""
+    chosen = (oc or {}).get("species_kind") or "auto"
+    if chosen in ("furry", "human", "creature"):
+        return chosen
+    text = " ".join(
+        _as_text((oc or {}).get(key)) for key in ("species", "appearance", "background")
+    ).lower()
+    for kind in ("furry", "creature", "human"):
+        if any(key.lower() in text for key in _SPECIES_KEYS[kind]):
+            return kind
+    return "human"
+
+
+def resolve_art_style(oc):
+    """画风，非法值回退 Q 版"""
+    style = (oc or {}).get("art_style") or "chibi"
+    return style if style in _STYLE_PROMPT else "chibi"
 
 
 def _as_text(value, default=""):
@@ -154,8 +255,11 @@ def normalize_config(raw):
     oc["greeting"] = oc["greeting"] or "哟！你来啦，今天过得怎么样？"
     # 资源路径等可选字段原样保留，不被标准化丢掉
     for extra in ASSET_FIELDS:
-        value = raw.get(extra)
-        if value:
+        if extra not in raw:
+            continue
+        value = raw[extra]
+        # use_reference 这类布尔值 False 也是有效值，不能用 if value 判断
+        if extra == "use_reference" or value:
             oc[extra] = value
     return oc
 
@@ -196,15 +300,69 @@ def save_config(oc):
         json.dump(oc, f, ensure_ascii=False, indent=2)
 
 
+def _english_only(text):
+    """只保留能交给 CLIP 的英文片段；中文原样塞进去只会稀释提示词"""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    if any("\u4e00" <= ch <= "\u9fff" for ch in text):
+        return ""
+    return text
+
+
+# 取景放最前面：CLIP 对句首的词更敏感，「full body」放后面时 SDXL 经常只画半身
+_FRAMING = (
+    "full body, standing, from head to toe, solo, single character, "
+    "solid white background, isolated on white"
+)
+
+
 def build_portrait_prompt(oc):
-    """立绘提示词：Q版桌宠比例 + 外貌字段 + 固定的手背花纹校正"""
-    return (
-        "chibi, Q-version, cute desktop mascot, big round head, small compact body, short limbs, "
-        f"furry character, anthro, {oc['appearance']}, "
-        "crescent moon marking on the BACK of the character's own left hand, "
-        "five-pointed star marking on the BACK of the character's own right hand, "
-        "flat color illustration, clean lineart, cel shading, character reference sheet, white background"
-    )
+    """立绘提示词：取景 + 画风 + 物种 + 外貌 + 专属标记，全部来自人设"""
+    style = resolve_art_style(oc)
+    kind = resolve_species_kind(oc)
+    parts = [_FRAMING, _STYLE_PROMPT[style], _SUBJECT_PROMPT[kind]]
+    species_en = _english_only(_as_text(oc.get("species")))
+    if species_en:
+        parts.append(species_en)
+    appearance = _as_text(oc.get("appearance_en")) or _as_text(oc.get("appearance"))
+    if appearance:
+        parts.append(appearance)
+    markings = _as_text(oc.get("markings_en")) or _as_text(oc.get("markings"))
+    if markings:
+        parts.append(markings)
+    parts.append(_STYLE_TAIL[style])
+    # 风格前缀和尾部会有重复词（clean lineart 等），去重后交给 CLIP
+    seen, words = set(), []
+    for part in parts:
+        for word in (w.strip() for w in part.split(",")):
+            if word and word.lower() not in seen:
+                seen.add(word.lower())
+                words.append(word)
+    return ", ".join(words)
+
+
+def build_negative_prompt(oc):
+    """负面词：通用质量词 + 按物种排除「被画成另一种生物」"""
+    words = [
+        "lowres", "bad anatomy", "bad hands", "extra fingers", "missing fingers",
+        "extra limbs", "deformed", "blurry", "watermark", "text", "signature",
+        "jpeg artifacts", "ugly", "duplicate", "cropped", "out of frame",
+        # 桌宠立绘必须是白底全身像，这两类最常被模型违反
+        "close-up", "portrait crop", "background scenery", "street", "sky",
+        "clouds", "landscape", "gradient background",
+        "multiple views", "multiple characters", "reference sheet", "turnaround",
+        "collage", "split screen", "upper body", "half body", "indoor", "wall", "door",
+    ]
+    kind = resolve_species_kind(oc)
+    if kind == "furry":
+        words += ["human face", "human skin", "human hair", "human body"]
+    elif kind == "human":
+        words += ["animal ears", "animal tail", "muzzle", "snout", "anthro"]
+    else:
+        # 非人生物很多是类人形的（精灵、机械、恶魔），只压畸形，不禁人脸
+        words += ["multiple heads", "malformed anatomy", "mutated limbs"]
+    return ", ".join(words)
 
 
 def build_system_prompt(oc):

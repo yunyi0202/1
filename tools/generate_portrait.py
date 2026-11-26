@@ -1,9 +1,17 @@
 # -*- coding: utf-8 -*-
-"""用本地 ComfyUI + SDXL 根据当前 OC 人设生成 Q 版立绘。
+"""用本地 ComfyUI + SDXL 按当前 OC 人设生成立绘。
+
+画风与物种来自人设（art_style / species_kind），参考图可选：
+- 有参考图且开着 use_reference：叠加 IP-Adapter，约束配色与花纹
+- 没有参考图：纯文字提示词生成
 
 用法：
 1. 先运行 python tools/setup_comfyui.py 完成部署
-2. 再运行 python tools/generate_portrait.py（脚本会自动启动 ComfyUI）
+2. python tools/generate_portrait.py
+   --refs a.png,b.png     临时指定参考图（覆盖配置）
+   --no-reference         本次不用参考图
+   --no-ipadapter         连 IP-Adapter 都不加载
+   --keep-server / --stop-server
 """
 
 import json
@@ -20,7 +28,14 @@ import uuid
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BASE_DIR)
 
-from core.oc_profile import build_portrait_prompt, load_config, slug  # noqa: E402
+from core import character_store  # noqa: E402
+from core.oc_profile import (  # noqa: E402
+    build_negative_prompt,
+    build_portrait_prompt,
+    load_config,
+    resolve_art_style,
+    slug,
+)
 from tools.setup_comfyui import find_comfy_root  # noqa: E402
 
 COMFY_HOST = "http://127.0.0.1:8188"
@@ -30,42 +45,45 @@ CHECKPOINT = "sd_xl_base_1.0.safetensors"
 IPADAPTER_FILE = "ip-adapter-plus_sdxl_vit-h.safetensors"
 CLIP_VISION_FILE = "CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors"
 
-# 由 configure() 按当前 OC 填充
-REFERENCE_IMAGE = None
-REF_INPUT_NAME = "reference.png"
+MAX_REFERENCES = 3
+
+# 由 configure() 按当前 OC 填充：本地绝对路径 / ComfyUI input 里的文件名
+REFERENCE_IMAGES = []
+REF_INPUT_NAMES = []
 
 
-def find_reference(oc):
-    """找当前 OC 的参考图：配置字段 → 名字约定 → 目录里唯一的一张"""
-    explicit = oc.get("reference")
-    if explicit:
-        path = explicit if os.path.isabs(explicit) else os.path.join(BASE_DIR, explicit)
-        if os.path.exists(path):
-            return path
+def find_references(oc):
+    """收集参考图：命令行 --refs > 配置 references > 旧的 reference/命名约定"""
+    if "--no-reference" in sys.argv:
+        return []
+    if "--refs" in sys.argv:
+        index = sys.argv.index("--refs")
+        if index + 1 < len(sys.argv):
+            raw = sys.argv[index + 1].split(",")
+            return [p.strip() for p in raw if p.strip() and os.path.exists(p.strip())][:MAX_REFERENCES]
+
+    if oc.get("use_reference") is False:
+        return []
+
+    char_id = oc.get("_char_id") or slug(oc)
+    found = character_store.reference_paths(char_id, oc)
+    if found:
+        return found[:MAX_REFERENCES]
+
+    # 兼容旧约定：assets/oc_portraits/{名字}_chibi_ref.png
     name = slug(oc)
     for candidate in (f"{name}_chibi_ref.png", f"{name}_ref.png"):
         path = os.path.join(PORTRAIT_DIR, candidate)
         if os.path.exists(path):
-            return path
-    import glob
-
-    found = sorted(glob.glob(os.path.join(PORTRAIT_DIR, "*_ref.png")))
-    return found[0] if len(found) == 1 else None
+            return [path]
+    return []
 
 
 def configure(oc):
-    """按当前 OC 设定参考图与 ComfyUI input 里的文件名"""
-    global REFERENCE_IMAGE, REF_INPUT_NAME
-    REFERENCE_IMAGE = find_reference(oc)
-    REF_INPUT_NAME = f"{slug(oc)}_ref.png"
-    return REFERENCE_IMAGE
-
-NEGATIVE_PROMPT = (
-    "yellow body, yellow fur, white body, human, human face, human skin, human hair, "
-    "anime girl, armor, helmet, horns, multiple tails, background scenery, night sky, "
-    "moon in background, stars in background, lowres, bad anatomy, bad hands, extra fingers, "
-    "missing fingers, deformed, blurry, watermark, text, signature, jpeg artifacts, ugly, duplicate"
-)
+    """按当前 OC 决定参考图与它们在 ComfyUI input 里的文件名"""
+    global REFERENCE_IMAGES
+    REFERENCE_IMAGES = find_references(oc)
+    return REFERENCE_IMAGES
 
 
 def http_get_json(url, timeout=5):
@@ -101,7 +119,7 @@ def comfy_pid():
     try:
         output = subprocess.run(
             ["netstat", "-ano"], capture_output=True, text=True,
-            timeout=15, encoding="utf-8", errors="ignore",
+            timeout=15, encoding="utf-8", errors="replace",
         ).stdout or ""
     except Exception:
         return None
@@ -117,7 +135,7 @@ def stop_comfyui():
     pid = comfy_pid()
     if pid:
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, errors="replace")
         print("已关闭 ComfyUI，释放内存与显存")
         return True
     print("ComfyUI 未在运行")
@@ -162,20 +180,28 @@ def start_comfyui():
 
 
 def read_positive_prompt():
-    english_prompt = os.path.join(PORTRAIT_DIR, "portrait_prompt_en.txt")
-    if os.path.exists(english_prompt):
-        with open(english_prompt, "r", encoding="utf-8") as handle:
-            base = handle.read().strip()
-    elif os.path.exists(PROMPT_FILE):
-        with open(PROMPT_FILE, "r", encoding="utf-8") as handle:
+    """提示词：角色自己的英文覆盖 > 由人设现拼 > 旧的全局缓存。
+
+    旧版本这里优先读 assets/oc_portraits/portrait_prompt_en.txt，那是当初手写给
+    某一个角色用的，结果所有角色都被画成那个角色。现在只认角色目录里的同名文件。
+    """
+    oc = load_config() or {}
+    char_id = oc.get("_char_id") or slug(oc)
+    override = os.path.join(character_store.char_dir(char_id), "portrait_prompt_en.txt")
+    if os.path.exists(override):
+        with open(override, "r", encoding="utf-8") as handle:
             base = handle.read().strip()
     else:
-        oc = load_config() or {}
         base = build_portrait_prompt(oc)
 
+    tail = {
+        "chibi": "cute chibi mascot",
+        "anime": "anime illustration",
+        "semi_real": "detailed illustration",
+    }.get(resolve_art_style(oc), "character illustration")
     return (
         f"{base}, best quality, highly detailed, vibrant colors, sharp focus, "
-        "consistent character design, cute chibi mascot"
+        f"consistent character design, {tail}"
     )
 
 
@@ -189,19 +215,23 @@ def ipadapter_ready():
     return os.path.exists(ipadapter_path) and os.path.exists(clip_path) and os.path.isdir(node_path)
 
 
-def prepare_reference():
-    """把参考立绘放进 ComfyUI 的 input 目录，供 LoadImage 读取。"""
+def prepare_references():
+    """把参考图复制进 ComfyUI 的 input 目录，返回文件名列表。"""
     root = find_comfy_root()
     if not root:
         raise RuntimeError("未找到 ComfyUI")
     input_dir = os.path.join(root, "input")
     os.makedirs(input_dir, exist_ok=True)
-    destination = os.path.join(input_dir, REF_INPUT_NAME)
-    shutil.copy2(REFERENCE_IMAGE, destination)
-    return REF_INPUT_NAME
+    names = []
+    for index, source in enumerate(REFERENCE_IMAGES, start=1):
+        ext = os.path.splitext(source)[1].lower() or ".png"
+        name = f"ref_{index}{ext}"
+        shutil.copy2(source, os.path.join(input_dir, name))
+        names.append(name)
+    return names
 
 
-def build_workflow(positive, negative, seed, use_ipadapter=False):
+def build_workflow(positive, negative, seed, ref_names=None, ipadapter_ready_=False, oc=None):
     model_ref = ["1", 0]
     workflow = {
         "1": {
@@ -245,11 +275,8 @@ def build_workflow(positive, negative, seed, use_ipadapter=False):
         },
     }
 
-    if use_ipadapter:
-        workflow["10"] = {
-            "class_type": "LoadImage",
-            "inputs": {"image": REF_INPUT_NAME},
-        }
+    names = list(ref_names or [])
+    if names and ipadapter_ready_:
         workflow["11"] = {
             "class_type": "IPAdapterUnifiedLoader",
             "inputs": {
@@ -257,21 +284,34 @@ def build_workflow(positive, negative, seed, use_ipadapter=False):
                 "preset": "PLUS (high strength)",
             },
         }
-        workflow["12"] = {
-            "class_type": "IPAdapterAdvanced",
-            "inputs": {
-                "model": ["11", 0],
-                "ipadapter": ["11", 1],
-                "image": ["10", 0],
-                "weight": 1.0,
-                "weight_type": "linear",
-                "combine_embeds": "concat",
-                "start_at": 0.0,
-                "end_at": 1.0,
-                "embeds_scaling": "K+mean(V) w/ C penalty",
-            },
-        }
-        workflow["5"]["inputs"]["model"] = ["12", 0]
+        model_ref = ["11", 0]
+        # 权重不宜给满：1.0 时参考图会压过文字（换个角色也会被画成参考图里的角色）。
+        # 0.65 左右既能锁配色，又留给提示词发挥空间。
+        strength = float(oc.get("reference_strength") or 0.65)
+        weight = round(min(1.0, strength / max(1, len(names)) ** 0.5), 3)
+        for index, name in enumerate(names):
+            load_id = f"2{index}0"
+            adapter_id = f"2{index}1"
+            workflow[load_id] = {
+                "class_type": "LoadImage",
+                "inputs": {"image": name},
+            }
+            workflow[adapter_id] = {
+                "class_type": "IPAdapterAdvanced",
+                "inputs": {
+                    "model": model_ref,
+                    "ipadapter": ["11", 1],
+                    "image": [load_id, 0],
+                    "weight": weight,
+                    "weight_type": "linear",
+                    "combine_embeds": "concat",
+                    "start_at": 0.0,
+                    "end_at": 1.0,
+                    "embeds_scaling": "K+mean(V) w/ C penalty",
+                },
+            }
+            model_ref = [adapter_id, 0]
+        workflow["5"]["inputs"]["model"] = model_ref
 
     return workflow
 
@@ -308,32 +348,39 @@ def download_image(image_info, destination):
 
 def main():
     oc = load_config() or {}
-    reference = configure(oc)
+    references = configure(oc)
+    style = resolve_art_style(oc)
+    negative = build_negative_prompt(oc)
     started_here = False
     if not server_alive():
         start_comfyui()
         started_here = True
 
     use_ipadapter = (
-        "--no-ipadapter" not in sys.argv and ipadapter_ready() and bool(reference)
+        "--no-ipadapter" not in sys.argv and ipadapter_ready() and bool(references)
     )
     positive = read_positive_prompt()
+    ref_names = []
     if use_ipadapter:
-        prepare_reference()
+        ref_names = prepare_references()
         positive += (
             ", exact same character design as the reference image, "
-            "same fur colors, same markings, same outfit"
+            "same colors, same markings, same outfit, consistent proportions"
         )
-        print(f"已启用 IP-Adapter：参考图 {os.path.basename(reference)} 将约束角色毛色、花纹和配色。")
-    elif not reference:
-        print("没有找到当前角色的参考图，使用纯文字提示词生成。")
-        print("  参考图请放到 assets/oc_portraits/{角色名}_chibi_ref.png，或在 oc_config.json 里写 reference 字段。")
+        print(f"已启用 IP-Adapter：{len(references)} 张参考图（"
+              + "、".join(os.path.basename(p) for p in references)
+              + "）将约束配色与花纹。")
+    elif not references:
+        print("本次不使用参考图，纯文字提示词生成。")
+        print("  想用参考图：在创作台点「添加参考图」，或写进 oc_config.json 的 references 字段。")
     else:
-        print("未检测到 IP-Adapter，使用纯文字提示词生成。")
+        print("检测到参考图，但 IP-Adapter 未就绪（缺模型或缺节点），退回纯文字生成。")
+
+    print(f"画风：{style}｜物种：{oc.get('species_kind') or 'auto'}")
 
     seed = random.randint(1, 2 ** 31 - 1)
     payload = {
-        "prompt": build_workflow(positive, NEGATIVE_PROMPT, seed, use_ipadapter),
+        "prompt": build_workflow(positive, negative, seed, ref_names, use_ipadapter, oc),
         "client_id": str(uuid.uuid4()),
     }
 
@@ -346,7 +393,7 @@ def main():
     image_info = wait_for_result(prompt_id)
     os.makedirs(PORTRAIT_DIR, exist_ok=True)
     timestamp = time.strftime("%Y%m%d_%H%M%S")
-    destination = os.path.join(PORTRAIT_DIR, f"local_chibi_portrait_{timestamp}.png")
+    destination = os.path.join(PORTRAIT_DIR, f"local_{style}_portrait_{timestamp}.png")
     download_image(image_info, destination)
     print(f"\n✅ 本地立绘已生成：{destination}")
 
