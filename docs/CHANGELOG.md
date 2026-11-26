@@ -1,0 +1,86 @@
+# 改动记录
+
+这个项目从 GitHub 搬到本地之后，做了几轮较大的改造。下面按主题记录「加了什么、为什么加、后来删了什么」，方便以后回看某段代码是怎么来的。
+
+---
+
+## 2026-11-26 整理：删除废弃实现
+
+目标：仓库里只留「现在真的在跑」的代码和资源。
+
+### 删除的代码
+
+| 文件 / 模块 | 原因 |
+|---|---|
+| `core/pet_rig.py`、`tools/preview_rig.py`、`tools/make_rig_gif.py` | 自研骨骼层：把 9 层部件当刚体驱动。整块转头做不出透视，脖子和耳根只能靠补色，实际观感"很怪"，已回滚 |
+| `core/pet_motion.py` 的 `_wave` / `_wobble` / `pose_swing` / `has_pose` / `Frame.arm` | 只服务挥手与摇晃 |
+| 眨眼链路：`BLINK_*` 常量、`_update_blink`、`Frame.blink`、`pet_render.draw_eyelids`、`face_lids.png` | 用毛色盖出来的眼皮不自然；原画眼皮要绑骨才有意义 |
+| 手臂交接层：`desktop_pet` 的 `stand_arm` / `stand_body` / `_draw_arm` / `_handoff_progress`、`pose_swing` | 挥手收尾的"手臂放下"专用，挥手下线后成为死代码 |
+| `core/oc_profile.find_rigs` | 读 `poses/rig/*.json` 的肢体绑定，同上 |
+| `tools/test_blink.py`、`tools/make_blink_gif.py`、`tools/test_pose_rig.py`、`tools/make_pose_rig.py`、`tools/make_stand_arm.py` | 上述功能的验证/生成脚本 |
+| `tools/live2d_blink_demo.py`、`tools/download_live2d_model.py`、`tools/make_live2d_source_psd.py` | moc3 渲染验证与旧版 4 层 PSD（已被 `make_live2d_layers.py` 的 9 层方案取代） |
+
+### 删除的资源
+
+- `_tmp_l2d/`：Live2D 排查用的临时脚本与截图
+- `assets/_blink_*.png`、`_eyes_probe.png`、`_face_check.png`：眨眼调试图
+- `assets/pet_wave_*.gif`、`pet_wave_frames.png`、`pet_wobble_preview.gif`：挥手/摇晃演示
+- `assets/pet_*_preview.gif`（bow / hop_twice / shake_head / stretch）、`pet_action_*.png`、`pet_pose_sheet.png`、`pet_all_actions_final.png`：动作对比中间产物，可用 `tools/render_action_gif.py` 重新生成
+- `assets/characters/凨逸/poses/wave.png`、`poses/rig/`、`poses/rig_backup_prefill/`、`poses/_sources/`：挥手姿势与切图中间产物
+- `assets/live2d/`（官方样例模型 Haru / Mark）：只用于验证 moc3 渲染
+- `assets/oc_portraits/fengyi_ipadapter_sample.png`、`fengyi_local_chibi.png`：生成过程样张
+
+### 统一与修正
+
+- 折腰参数（`WAIST_POS` / `BEND_SQUASH` / `BEND_WIDEN`）改为只定义在 `core/pet_render.py`，桌面端与离屏预览共用一份，之前两边数值不一致（0.58/0.40/0.10 与 0.46/0.58/0.00），预览 GIF 和真实效果对不上
+- `pet_render.draw_layer` 的签名统一为 `(painter, pixmap, bend)`，与 `desktop_pet._draw_layer` 一致，不再有 `(body, arm, rig)` 三层元组
+- `.gitignore` 补齐生成物、个人数据与运行时状态（见下）
+- README 重写为"当前状态"文档，被移除的功能集中记在「已经移除的功能」一节
+
+---
+
+## 表情系统（11 个）
+
+- 起点是"点一下就换个表情 + 播个动作 + 说句话"，不要求动作连贯
+- 关键决定：**不碰原图的眼睛**。最早用毛色画眼皮盖眼球，出现直角色块，被否掉；改成只重画眉毛、嘴、腮红、符号
+- 嘴部：先按颜色抠出原嘴形状做闭运算，擦掉原嘴，再把原嘴像素变形（翻转/缩放/偏移）贴回，配合锥形笔触的线条，避免"贴纸感"
+- 踩过的坑：`paste` 到透明画布会预乘 RGB 让羽化边发暗（獠牙状尖角），改用 `putalpha` + `alpha_composite`；抠嘴范围不够会漏嘴角钩
+- 脸上符号（问号、汗滴、怒气、星星、Zzz 等）定位在"两耳之间的额头顶点"上方，早期算错落在耳朵上像耳钉
+- 结果：开心 / 苦笑 / 生气 / 难过 / 害羞 / 惊讶 / 得意 / 困惑 / 困倦 / 兴奋 / 委屈，配 `expression_panel.py` 面板自选
+
+## 对话质量（v4）
+
+| 项 | 改动 |
+|---|---|
+| 采样参数 | `0.85/0.9/1.08` → `0.72/0.85/1.15`（温度、top_p、复读抑制） |
+| 历史过滤 | 点击/摸头/表情的 `[互动]` 台词不再进入上下文 |
+| 输出润色 | `core/reply_polish.py`：去 AI 腔、去 markdown、压标点、超长截断，误删则回退原文 |
+| 标签对齐 | 情绪白名单补齐到 12 个，与 11 张表情一一对应；补上 `wag_tail` / `ear_twitch` / `nod` 三个缺失动作；`react()` 真的会换脸 |
+| 场景示例 | `core/scene_examples.py`：七类场景，按关键词只注入一组 |
+| 长对话摘要 | `memory/chat_summary.py`：每 8 轮合并一次，≤120 字，窗口从 8 轮扩到 12 轮 |
+| 主动搭话 | `ProactiveWorker`：闲置 25 分钟 + 间隔 90 分钟 + 每天 ≤3 次 |
+
+## 记忆
+
+- `memory/long_term.py`：事实提炼 + 检索打分（二元组 + 0.45×单字 + 新鲜度 + 提及次数）
+- 曾经的 bug：提炼时喂的是"最近 10 条历史"，其中九成是互动台词，模型正确地判定"无可提取"，导致 22 轮真实对话 0 条记忆。改为只取真实对话后恢复
+- 提炼 prompt 加了 few-shot 示例后，噪音（"用户有点冷""角色没有特别的人"）明显减少
+
+## 物理与交互
+
+- 轻物理：松手速度 > 420px/s 进入抛物线，撞墙反弹、落地压扁、停稳后贴边吸附
+- 修过"抛到最高点就停住"（速度≈0 时判停）和"飞上屏幕顶部"两个问题
+- 待机只保留 Q 弹：不晃动、不歪头、不眨眼（按需求关闭）
+
+## 离线语音
+
+- `core/sapi_voice.py` 直调 `SAPI.SpVoice`，零依赖
+- 踩坑：`ctypes.oledll` 会截断 `SysAllocString` 指针，改 `WinDLL` + `restype=c_void_p`；`DISPPARAMS.rgvarg` 需 `cast(byref(arg), POINTER(VARIANT))`
+- `core/speech.py`：队列最长 3 句、后台线程，开关存 `assets/pet_settings.json`
+
+## Live2D
+
+- 早期 PSD 只有 4 层，且底层是完整立绘，导入 Cubism 会重影，等于不可用
+- 重做为 9 层互斥素材：前层从后层挖走、底层补色，重合成色差 0.04/255，6 组变形压力测试不露白洞
+- 说明书 `docs/LIVE2D_绑骨说明.md`：变形器层级、8 个参数、眨眼、导出的逐步操作
+- 未完成：`.moc3` 需要在 Cubism 里手工拖变形器，尚未产出

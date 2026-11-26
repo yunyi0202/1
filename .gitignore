@@ -1,11 +1,16 @@
-# 大体积桌宠核心与压缩包不入库
+# 大体积运行时与模型（不入库，按 README 自行下载）
 core_vtuber/
 llama_runtime/
 models/
+comfyui/
+tools/_live2d_tools/
+tools/7zr.exe
 *.zip
 *.7z
 *.rar
+*.part
 *.gguf
+*.psd
 download_llm.log
 download_model.log
 verify_log.txt
@@ -21,6 +26,26 @@ __pycache__/
 .DS_Store
 Thumbs.db
 
-# 个人聊天记录与提醒（可选保留，先忽略隐私）
-memory/chat_history.json
+# 运行时状态（跟机器相关，不该进仓库）
+assets/pet.pid
+assets/pet_settings.json
+assets/pet_window_state.json
+assets/active_character.json
+logs/
+
+# 个人数据：聊天记录、记忆、摘要（隐私）
+memory/chat_history*.json
+memory/long_term*.json
+memory/chat_summary*.json
 reminder/reminders.json
+
+# 生成物（脚本可重建，见 README「Live2D 路线」与「工具脚本」）
+assets/characters/*/live2d_layers/
+assets/characters/*/live2d/
+assets/characters/*/poses/_sources/
+assets/characters/*/poses/rig_backup_prefill/
+assets/characters/*/face/_preview.png
+assets/live2d/
+assets/live2d_preview/
+assets/pet_*_preview.gif
+_tmp_*/
