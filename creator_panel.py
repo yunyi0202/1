@@ -539,6 +539,7 @@ class CreatorPanel(QWidget):
 
         if sprite_replaced:
             self._ask_rebuild_expressions(char_id)
+        return char_id
 
     # ------------------------------------------------------------ 换形象后重建表情
 
@@ -588,7 +589,6 @@ class CreatorPanel(QWidget):
             restart_desktop_pet(char_id)
         self.status.setText("表情已按新立绘重画完成")
         QMessageBox.information(self, "表情已更新", "11 张表情已按新立绘重画，桌宠已重启。")
-        return char_id
 
     def launch_pet(self):
         char_id = self.save(silent=True)
@@ -723,13 +723,32 @@ class CreatorPanel(QWidget):
     def generate_portrait(self):
         char_id = self.save(silent=True)
         if not char_id:
+            # 保存失败时静默 return 会让按钮看起来「没反应」，这里必须说清原因
+            QMessageBox.warning(
+                self, "先保存角色",
+                "保存这一步没成功，所以没开始生成。\n\n"
+                "检查一下「名字」是否填了，或者看 logs/creator_panel.log 里的报错。",
+            )
             return
+        # 生图要 5~6GB 显存，对话模型正占着时必须先让出来，否则 SDXL 会 OOM 或出黑图
+        from core import llama_runtime
+        if llama_runtime.is_server_up(timeout=1):
+            if QMessageBox.question(
+                self, "要先让出显存",
+                "本地对话模型正占着 5~6GB 显存，SDXL 生图也需要这么多，\n"
+                "两者同时跑会显存不足、出黑图或直接失败。\n\n"
+                "现在先关掉对话模型来生成立绘吗？（生成完点「放到桌面上」会重新拉起它）",
+            ) != QMessageBox.StandardButton.Yes:
+                return
+            llama_runtime.force_stop()
+            time.sleep(2)
+
         avail = sysinfo.available_mb()
-        if avail is not None and avail < 5000:
+        if avail is not None and avail < 4000:
             QMessageBox.warning(
                 self, "内存不太够",
                 f"现在只剩 {avail} MB 可用内存，本地生图（ComfyUI + SDXL）大约需要 5GB。\n\n"
-                "建议先关掉对话桌宠或浏览器，再回来生成。",
+                "建议先关掉浏览器/游戏等占内存的程序再回来生成。",
             )
             return
         style_label = self.style_combo.currentText()
@@ -747,11 +766,13 @@ class CreatorPanel(QWidget):
         ) != QMessageBox.StandardButton.Yes:
             return
         self.status.setText("正在调用本地 ComfyUI，可能要几分钟……")
+        QApplication.processEvents()      # 不刷一次，界面会一直停在按下前的样子
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             result = subprocess.run(
                 [sys.executable, os.path.join(BASE_DIR, "tools", "generate_portrait.py")],
                 capture_output=True, text=True, timeout=1800, cwd=BASE_DIR,
+                errors="replace",
             )
         except Exception as exc:  # noqa: BLE001
             QApplication.restoreOverrideCursor()

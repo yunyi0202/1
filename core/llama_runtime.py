@@ -156,6 +156,62 @@ def _write_pid(pid):
         pass
 
 
+def force_stop():
+    """无条件结束本机那份 llama-server（哪怕它是本次进程之外启动的）。
+
+    生图需要 5~6GB 显存，对话模型正占着时 SDXL 会 OOM 或出黑图，
+    所以在跑 ComfyUI 之前要能把它让出来。
+    """
+    try:
+        with open(SERVER_PID_FILE, "r", encoding="utf-8") as handle:
+            pid = int((handle.read() or "0").strip() or 0)
+    except Exception:
+        pid = 0
+    if not pid:
+        return False
+    killed = _kill_pid(pid)
+    # 只有确实死了才清 pid 文件：之前无论成败都清，结果服务还活着、pid 却丢了，
+    # 之后再也找不到这个孤儿，它就一直占着 8090 和几 GB 显存
+    if not killed:
+        return False
+    try:
+        os.remove(SERVER_PID_FILE)
+    except OSError:
+        pass
+    global _proc, _owned
+    _proc = None
+    _owned = False
+    return True
+
+
+def _kill_pid(pid):
+    """结束进程并确认它真的没了（taskkill 可能因权限静默失败）"""
+    try:
+        import psutil
+        proc = psutil.Process(pid)
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except Exception:      # noqa: BLE001
+            proc.kill()
+            try:
+                proc.wait(timeout=3)
+            except Exception:  # noqa: BLE001
+                pass
+        return not psutil.pid_exists(pid)
+    except ImportError:
+        pass
+    except Exception:          # noqa: BLE001
+        return False
+    try:
+        subprocess.run(["taskkill", "/F", "/PID", str(pid)],
+                       capture_output=True, timeout=10)
+    except Exception:          # noqa: BLE001
+        return False
+    time.sleep(0.6)
+    return not port_in_use()
+
+
 def kill_orphans():
     """结束「上次异常退出」留下的 llama-server。
 
