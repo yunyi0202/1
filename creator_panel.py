@@ -362,6 +362,15 @@ class CreatorPanel(QWidget):
         config["art_style"] = self.style_combo.currentData() or "chibi"
         config["species_kind"] = self.species_combo.currentData() or "auto"
         config["use_reference"] = self.use_ref_check.isChecked()
+
+        # 表单上没有、但配置里可能有的字段（markings / appearance_en / sprite / icon 等）
+        # 必须原样带回去：_collect 只返回表单值的话，从面板保存一次就会把它们抹掉。
+        if self.current_id:
+            existing = character_store.load_raw(self.current_id) or {}
+            for key, value in existing.items():
+                if key in config or key in ("name",):
+                    continue
+                config[key] = value
         return config
 
     def new_character(self):

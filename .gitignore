@@ -28,6 +28,7 @@ Thumbs.db
 
 # 运行时状态（跟机器相关，不该进仓库）
 assets/pet.pid
+assets/llama.pid
 assets/pet_settings.json
 assets/pet_window_state.json
 assets/active_character.json

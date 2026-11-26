@@ -294,8 +294,10 @@ class ServerWorker(QThread):
         started_here = False
         try:
             if not llama_runtime.is_server_up():
+                # 强杀桌宠时 llama-server 会变成孤儿，继续占 8090 和 3GB 内存
+                llama_runtime.kill_orphans()
                 ok, message = llama_runtime.start_server()
-                started_here = ok
+                started_here = llama_runtime.owns_server()
                 if not ok:
                     self.ready.emit(False, message, None, False)
                     return
